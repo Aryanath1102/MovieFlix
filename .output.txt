@@ -1,0 +1,516 @@
+#
+# DO NOT EDIT — generated from templates/install.ps1.template by templates/generate.sh
+# Junie CLI Installer for Windows
+# Usage: irm https://junie.jetbrains.com/install.ps1 | iex
+#
+# To install a specific version:
+# $env:JUNIE\_VERSION="656.1"; irm https://junie.jetbrains.com/install.ps1 | iex
+#
+$ErrorActionPreference = 'Stop'
+$CHANNEL = "release"
+$UPDATE\_INFO\_URL = "https://raw.githubusercontent.com/jetbrains-junie/junie/main/update-info.jsonl"
+$INSTALL\_TAG = ""
+$GITHUB\_RELEASES = "https://github.com/JetBrains/junie/releases"
+$JUNIE\_BIN = Join-Path $HOME ".local\bin"
+$JUNIE\_DATA = Join-Path $HOME ".local\share\junie"
+# One-shot mode (set by the shim for `junie --`): install/refresh this
+# channel's latest build but do NOT touch the existing shim, the `current`
+# pointer, or PATH -- the default channel must stay intact. When set, the
+# installed version is reported back via $env:JUNIE\_ONESHOT\_VERSION\_FILE.
+$ONESHOT = $env:JUNIE\_ONESHOT
+function Log($msg) { Write-Host "[Junie] $msg" }
+function Log-Error($msg) { Write-Host "[Junie] ERROR: $msg" -ForegroundColor Red }
+function Get-Sha256($file) {
+(Get-FileHash -Path $file -Algorithm SHA256).Hash.ToLower()
+}
+# Delete a file by its literal path via the .NET API. PowerShell's path provider
+# (Remove-Item/Test-Path/Set-Location/...) mishandles 8.3 short paths whose short
+# name is LONGER than the long name -- e.g. %TEMP% on dotted usernames such as
+# "a.lastname" resolving to C:\Users\A####~1.LAS\... -- throwing a terminating
+# PSArgumentException ("An object at the specified path ... does not exist") that
+# -ErrorAction cannot suppress (PowerShell issue #17359). The .NET API resolves
+# such paths correctly. [System.IO.File]::Delete is a no-op if the file is gone.
+function Remove-TempFile($file) {
+try { [System.IO.File]::Delete($file) } catch { }
+}
+# Whether a version directory already contains the expected binary. Used in
+# one-shot mode to skip a redundant re-download of an already-installed build.
+function Test-OneshotTargetReady($dir) {
+Test-Path (Join-Path $dir "junie\junie.exe")
+}
+# Detect architecture
+$ARCH = $env:PROCESSOR\_ARCHITECTURE
+switch ($ARCH) {
+"AMD64" {$ARCH\_NAME = "amd64" }
+"ARM64" {$ARCH\_NAME = "aarch64" }
+default { Log-Error "Unsupported architecture: $ARCH"; exit 1 }
+}
+$PLATFORM = "windows-$ARCH\_NAME"
+function Fetch-LatestVersion {
+Log "Fetching latest version info..."
+$jsonl = Invoke-RestMethod -Uri $UPDATE\_INFO\_URL
+$lines = $jsonl -split "`n" | Where-Object { $\_ -match "`"platform`":`"$PLATFORM`"" }
+if (-not $lines) {
+Log-Error "No release found for platform: $PLATFORM"
+exit 1
+}
+$entry = $lines | Select-Object -Last 1
+$parsed = $entry | ConvertFrom-Json
+$script:VERSION = $parsed.version
+$script:DOWNLOAD\_URL = $parsed.downloadUrl
+$script:SHA256 = $parsed.sha256
+if (-not $script:VERSION -or -not $script:DOWNLOAD\_URL) {
+Log-Error "Failed to parse version info"
+exit 1
+}
+}
+# Look up the SHA-256 checksum for a specific version+platform from the
+# update-info JSONL so that explicit JUNIE\_VERSION requests can still be
+# integrity-checked. Returns the checksum if found, or an empty string otherwise.
+# Best-effort: network/parse failures or a version that isn't listed simply
+# result in an empty checksum (the caller decides how to proceed).
+function Fetch-VersionSha256($wantVersion) {
+try {
+$jsonl = Invoke-RestMethod -Uri $UPDATE\_INFO\_URL
+} catch {
+return ""
+}
+$lines = $jsonl -split "`n" | Where-Object { $\_ -match "`"platform`":`"$PLATFORM`"" }
+foreach ($line in $lines) {
+try {
+$parsed = $line | ConvertFrom-Json
+} catch {
+continue
+}
+if ($parsed.version -eq $wantVersion) {
+return $parsed.sha256
+}
+}
+return ""
+}
+# Determine version: use JUNIE\_VERSION env var if set, otherwise fetch latest
+if ($env:JUNIE\_VERSION) {
+$VERSION = $env:JUNIE\_VERSION
+$DOWNLOAD\_URL = "$GITHUB\_RELEASES/download/$VERSION/junie-$CHANNEL-$VERSION-$PLATFORM.zip"
+Log "Using specified version: $VERSION"
+# Even for an explicitly requested version, try to look up its published
+# checksum so the download is still integrity-checked. If the version isn't
+# listed in update-info we proceed without a checksum (best-effort).
+$SHA256 = Fetch-VersionSha256 $VERSION
+if ($SHA256) {
+Log "Found published checksum for version $VERSION"
+} else {
+Log "Warning: No checksum found for version $VERSION; proceeding without integrity verification"
+}
+} else {
+Fetch-LatestVersion
+}
+Log "Installing Junie $VERSION for $PLATFORM..."
+# Create directories
+New-Item -ItemType Directory -Force -Path $JUNIE\_BIN | Out-Null
+New-Item -ItemType Directory -Force -Path "$JUNIE\_DATA\versions" | Out-Null
+New-Item -ItemType Directory -Force -Path "$JUNIE\_DATA\updates" | Out-Null
+if ($INSTALL\_TAG -and $INSTALL\_TAG -ne "") {
+New-Item -ItemType Directory -Force -Path "$JUNIE\_DATA\misc" | Out-Null
+[System.IO.File]::WriteAllText("$JUNIE\_DATA\misc\install\_tag", $INSTALL\_TAG)
+}
+# Download and install binary
+# Always re-download and overwrite the target version directory, regardless of
+# whether it already exists. This avoids reusing a previously cached broken or
+# partial install for the same version.
+$TARGET\_DIR = Join-Path "$JUNIE\_DATA\versions" $VERSION
+# In one-shot mode we still re-resolved "latest" above; only the download itself
+# is skipped when that exact version is already installed and valid.
+if ($ONESHOT -and (Test-OneshotTargetReady $TARGET\_DIR)) {
+Log "Version $VERSION already installed; skipping download"
+} else {
+$TMP\_ZIP = Join-Path $env:TEMP "junie-$VERSION.zip"
+Log "Downloading $DOWNLOAD\_URL"
+$oldProgress = $ProgressPreference
+$ProgressPreference = 'SilentlyContinue'
+Invoke-WebRequest -Uri $DOWNLOAD\_URL -OutFile $TMP\_ZIP -UseBasicParsing
+$ProgressPreference = $oldProgress
+# Verify checksum
+if ($SHA256) {
+$actualSha256 = Get-Sha256 $TMP\_ZIP
+if ($actualSha256 -ne $SHA256.ToLower()) {
+Log-Error "Checksum verification failed!"
+Log-Error "Expected: $SHA256"
+Log-Error "Got: $actualSha256"
+Remove-TempFile $TMP\_ZIP
+exit 1
+}
+Log "Checksum verified"
+}
+# Extract to a staging dir on the same filesystem as $TARGET\_DIR, validate the
+# resolved binary, then atomically rename into place. This mirrors the shim's
+# robust extraction so an interrupted install never leaves a half-extracted tree.
+$STAGING = Join-Path "$JUNIE\_DATA\versions" (".$VERSION.tmp." + $PID)
+if (Test-Path $STAGING) { Remove-Item -Recurse -Force $STAGING }
+New-Item -ItemType Directory -Force -Path $STAGING | Out-Null
+try {
+$oldProgress = $global:ProgressPreference
+$global:ProgressPreference = 'SilentlyContinue'
+Expand-Archive -Path $TMP\_ZIP -DestinationPath $STAGING -Force
+$global:ProgressPreference = $oldProgress
+# Validate that the expected binary is present in the staging tree.
+$StagedExe = Join-Path $STAGING "junie\junie.exe"
+if (-not (Test-Path $StagedExe)) {
+Log-Error "No junie binary found in downloaded payload"
+exit 1
+}
+# Remove any existing (possibly broken) version directory before the rename.
+if (Test-Path $TARGET\_DIR) { Remove-Item -Recurse -Force $TARGET\_DIR }
+Move-Item -Path $STAGING -Destination $TARGET\_DIR
+} catch {
+if (Test-Path $STAGING) { Remove-Item -Recurse -Force $STAGING }
+throw
+} finally {
+Remove-TempFile $TMP\_ZIP
+}
+}
+if ($ONESHOT) {
+# One-shot: report the installed version back to the caller (the shim) and
+# leave the shim, the `current` pointer, and PATH untouched.
+if ($env:JUNIE\_ONESHOT\_VERSION\_FILE) {
+[System.IO.File]::WriteAllText($env:JUNIE\_ONESHOT\_VERSION\_FILE, $VERSION)
+}
+Log "Ready (version $VERSION)"
+} else {
+# Write current version pointer file (plain text, not symlink)
+[System.IO.File]::WriteAllText("$JUNIE\_DATA\current", $VERSION)
+# Install shim batch file (embedded inline so it works when piped via irm ... | iex)
+$SHIM\_PATH = Join-Path $JUNIE\_BIN "junie.bat"
+$SHIM\_CONTENT = @'
+@echo off
+setlocal enabledelayedexpansion
+:: JUNIE\_MANAGED\_SHIM
+::
+:: Junie CLI Shim for Windows
+::
+:: This script is the entry point for Junie CLI. It handles:
+:: 1. Applying pending updates before launching
+:: 2. Version selection via JUNIE\_VERSION env or --use-version flag
+:: 3. Executing the appropriate version binary
+::
+:: Installation locations:
+:: Shim: ~/.local/bin/junie.bat
+:: Data: ~/.local/share/junie/
+:: Versions: ~/.local/share/junie/versions//junie/junie.exe
+:: Updates: ~/.local/share/junie/updates/
+set "JUNIE\_DATA=%USERPROFILE%\.local\share\junie"
+if defined JUNIE\_DATA\_DIR set "JUNIE\_DATA=%JUNIE\_DATA\_DIR%"
+set "VERSIONS\_DIR=%JUNIE\_DATA%\versions"
+set "UPDATES\_DIR=%JUNIE\_DATA%\updates"
+set "CURRENT\_FILE=%JUNIE\_DATA%\current"
+set "PENDING\_UPDATE=%UPDATES\_DIR%\pending-update.json"
+set "PROCESSING=%UPDATES\_DIR%\pending-update.json.processing"
+:: === Channel Switching (one-shot) ===
+::
+:: `junie --eap` (also --nightly / --release / --experimental, or --channel=)
+:: fetches and launches the latest build of another channel for this run only.
+:: It runs that channel's published installer in one-shot mode, which installs
+:: the build WITHOUT touching the shim, the `current` pointer, or PATH. We then
+:: launch that build directly, leaving the default channel completely intact.
+:: Channel list, injected from templates/channels.tsv by generate.sh.
+set "KNOWN\_CHANNELS=release eap nightly experimental"
+set "REQUESTED\_CHANNEL="
+:: Bareword flags (--eap, --nightly, ...). These contain no '=', so cmd's FOR
+:: tokenizer leaves them whole; match them data-driven from KNOWN\_CHANNELS.
+for %%A in (%\*) do (
+set "ARG=%%A"
+for %%C in (!KNOWN\_CHANNELS!) do if "!ARG!"=="--%%C" set "REQUESTED\_CHANNEL=%%C"
+)
+:: --channel=: cmd's FOR (and %1) tokenizes on '=', splitting this form
+:: into two tokens, so we cannot rely on the loop above. Parse it out of the
+:: raw argument string (%\*) instead. `%\*:\*--channel=%` drops everything up to
+:: and including `--channel`, leaving `= ...`; we then strip the `=` and
+:: take the first whitespace-delimited token as the channel name.
+set "ALL\_ARGS=%\*"
+set "CH\_AFTER=!ALL\_ARGS:\*--channel=!"
+if not "!CH\_AFTER!"=="!ALL\_ARGS!" if "!CH\_AFTER:~0,1!"=="=" (
+set "CH\_AFTER=!CH\_AFTER:~1!"
+for /f "tokens=1" %%V in ("!CH\_AFTER!") do set "REQUESTED\_CHANNEL=%%V"
+)
+if defined REQUESTED\_CHANNEL goto :channel\_oneshot
+goto :after\_channel\_oneshot
+:channel\_oneshot
+set "INSTALL\_BASE\_URL=https://junie.jetbrains.com"
+if defined JUNIE\_INSTALL\_BASE\_URL set "INSTALL\_BASE\_URL=%JUNIE\_INSTALL\_BASE\_URL%"
+:: Optional pinned build via --use-version=. Parsed from %\* for the same
+:: reason as --channel= (cmd tokenizes on '='). Empty => the channel's latest.
+set "REQUESTED\_BUILD="
+set "UV\_AFTER=!ALL\_ARGS:\*--use-version=!"
+if not "!UV\_AFTER!"=="!ALL\_ARGS!" if "!UV\_AFTER:~0,1!"=="=" (
+set "UV\_AFTER=!UV\_AFTER:~1!"
+for /f "tokens=1" %%V in ("!UV\_AFTER!") do set "REQUESTED\_BUILD=%%V"
+)
+:: Validate channel against the injected list.
+set "CH\_OK="
+for %%C in (!KNOWN\_CHANNELS!) do if /i "%%C"=="!REQUESTED\_CHANNEL!" set "CH\_OK=1"
+if not defined CH\_OK (
+echo [Junie] Error: Unknown channel '!REQUESTED\_CHANNEL!' 1>&2
+exit /b 1
+)
+if /i "!REQUESTED\_CHANNEL!"=="release" (
+set "INSTALLER\_URL=!INSTALL\_BASE\_URL!/install.ps1"
+) else (
+set "INSTALLER\_URL=!INSTALL\_BASE\_URL!/install-!REQUESTED\_CHANNEL!.ps1"
+)
+set "ONESHOT\_VFILE=%TEMP%\junie-oneshot-!RANDOM!.txt"
+if defined REQUESTED\_BUILD (
+echo [Junie] Fetching '!REQUESTED\_CHANNEL!' build !REQUESTED\_BUILD!... 1>&2
+) else (
+echo [Junie] Fetching latest '!REQUESTED\_CHANNEL!' build... 1>&2
+)
+:: JUNIE\_VERSION='' lets the installer pick the channel's latest build.
+powershell -NoProfile -Command "$env:JUNIE\_ONESHOT='1'; $env:JUNIE\_ONESHOT\_VERSION\_FILE='!ONESHOT\_VFILE!'; $env:JUNIE\_VERSION='!REQUESTED\_BUILD!'; iex (irm '!INSTALLER\_URL!')"
+if errorlevel 1 (
+echo [Junie] Error: Failed to install '!REQUESTED\_CHANNEL!' build 1>&2
+del /f /q "!ONESHOT\_VFILE!" 2>nul
+exit /b 1
+)
+if not exist "!ONESHOT\_VFILE!" (
+echo [Junie] Error: Channel installer did not report a version 1>&2
+exit /b 1
+)
+set "CH\_VERSION="
+set /p CH\_VERSION=<"!ONESHOT\_VFILE!"
+del /f /q "!ONESHOT\_VFILE!" 2>nul
+if not defined CH\_VERSION (
+echo [Junie] Error: Channel installer did not report a version 1>&2
+exit /b 1
+)
+if not exist "%VERSIONS\_DIR%\!CH\_VERSION!" (
+echo [Junie] Error: Channel build !CH\_VERSION! not found after install 1>&2
+exit /b 1
+)
+set "JUNIE\_EXE=%VERSIONS\_DIR%\!CH\_VERSION!\junie\junie.exe"
+if not exist "!JUNIE\_EXE!" (
+echo [Junie] Error: Binary not found: !JUNIE\_EXE! 1>&2
+exit /b 1
+)
+if not defined EJ\_RUNNER\_PWD set "EJ\_RUNNER\_PWD=%CD%"
+:: Filter out channel flags from args and launch the requested build directly.
+:: cmd splits `--channel=` into the tokens `--channel` and ``, so
+:: when we drop `--channel` we also drop the token that follows it (DROP\_NEXT).
+set "FILTERED\_ARGS="
+set "DROP\_NEXT="
+for %%A in (%\*) do (
+set "ARG=%%A"
+set "SKIP="
+if defined DROP\_NEXT (
+set "SKIP=1"
+set "DROP\_NEXT="
+)
+if "!ARG!"=="--channel" (
+set "SKIP=1"
+set "DROP\_NEXT=1"
+)
+if "!ARG!"=="--use-version" (
+set "SKIP=1"
+set "DROP\_NEXT=1"
+)
+for %%C in (!KNOWN\_CHANNELS!) do if "!ARG!"=="--%%C" set "SKIP=1"
+if not defined SKIP (
+if defined FILTERED\_ARGS (
+set "FILTERED\_ARGS=!FILTERED\_ARGS! %%A"
+) else (
+set "FILTERED\_ARGS=%%A"
+)
+)
+)
+:: One-shot launch: pass EJ\_RUNNER\_PWD and JUNIE\_DATA across endlocal, but NOT
+:: JUNIE\_SHIM\_PATH -- a temporary channel build must never adopt or self-update
+:: the default shim. Also force JUNIE\_SKIP\_UPDATE\_CHECK=1 so this temporary build
+:: never checks for, downloads, or stages an update that would clobber the user's
+:: persisted default channel (the binary honors it via SystemOptionsGroup).
+endlocal & set "EJ\_RUNNER\_PWD=%EJ\_RUNNER\_PWD%" & set "JUNIE\_DATA=%JUNIE\_DATA%" & set "JUNIE\_SKIP\_UPDATE\_CHECK=1" & "%JUNIE\_EXE%" %FILTERED\_ARGS%
+goto :eof
+:after\_channel\_oneshot
+::: === Defensive Sanitization ===
+:::
+::: JUNIE-2957 defense: drop pending-update.json / pending-update.json.processing
+::: if they are empty or unparseable BEFORE the atomic-claim rename below. A
+::: legitimate in-flight update writes the manifest fully and then renames it,
+::: so a zero-byte file or one missing `version`/`zipPath` can only be junk --
+::: a leftover from a prior crash or content planted by mistake. Without this,
+::: a stale .processing blocks all future updates AND can be inherited by the
+::: binary's own update path with CWD as a working-dir hint.
+if exist "%PENDING\_UPDATE%" (
+set "PEND\_OK="
+for /f "usebackq delims=" %%V in (`powershell -NoProfile -Command "try { $c = Get-Content -Raw -LiteralPath '%PENDING\_UPDATE%' -ErrorAction Stop; if ([string]::IsNullOrWhiteSpace($c)) { 'bad' } else { $j = $c | ConvertFrom-Json; if ($j.version -and $j.zipPath) { 'ok' } else { 'bad' } } } catch { 'bad' }"`) do set "PEND\_OK=%%V"
+if /i not "!PEND\_OK!"=="ok" (
+echo [Junie] Removing invalid update artifact: %PENDING\_UPDATE% 1>&2
+del /f /q "%PENDING\_UPDATE%" 2>nul
+)
+)
+if exist "!PROCESSING!" (
+set "PROC\_OK="
+for /f "usebackq delims=" %%V in (`powershell -NoProfile -Command "try { $c = Get-Content -Raw -LiteralPath '!PROCESSING!' -ErrorAction Stop; if ([string]::IsNullOrWhiteSpace($c)) { 'bad' } else { $j = $c | ConvertFrom-Json; if ($j.version -and $j.zipPath) { 'ok' } else { 'bad' } } } catch { 'bad' }"`) do set "PROC\_OK=%%V"
+if /i not "!PROC\_OK!"=="ok" (
+echo [Junie] Removing invalid update artifact: !PROCESSING! 1>&2
+del /f /q "!PROCESSING!" 2>nul
+)
+)
+:: === Apply Pending Update ===
+if not exist "%PENDING\_UPDATE%" goto :resolve\_version
+:: Atomically claim the pending update by renaming it.
+:: Only one instance can win the rename; others skip to resolve\_version.
+rename "%PENDING\_UPDATE%" "pending-update.json.processing" 2>nul
+if errorlevel 1 (
+echo [Junie] Another instance is applying the update, skipping 1>&2
+goto :resolve\_version
+)
+set "CLAIMED\_UPDATE=%UPDATES\_DIR%\pending-update.json.processing"
+:: Parse the claimed manifest using PowerShell (reliable JSON parsing)
+for /f "usebackq delims=" %%V in (`powershell -NoProfile -Command "(Get-Content '!CLAIMED\_UPDATE!' | ConvertFrom-Json).version"`) do set "UPD\_VERSION=%%V"
+for /f "usebackq delims=" %%Z in (`powershell -NoProfile -Command "(Get-Content '!CLAIMED\_UPDATE!' | ConvertFrom-Json).zipPath"`) do set "UPD\_ZIP=%%Z"
+for /f "usebackq delims=" %%S in (`powershell -NoProfile -Command "(Get-Content '!CLAIMED\_UPDATE!' | ConvertFrom-Json).sha256"`) do set "UPD\_SHA256=%%S"
+if not defined UPD\_VERSION (
+echo [Junie] Invalid pending update manifest, skipping 1>&2
+del /f /q "!CLAIMED\_UPDATE!" 2>nul
+goto :resolve\_version
+)
+if not defined UPD\_ZIP (
+echo [Junie] Invalid pending update manifest, skipping 1>&2
+del /f /q "!CLAIMED\_UPDATE!" 2>nul
+goto :resolve\_version
+)
+if not exist "!UPD\_ZIP!" (
+echo [Junie] Update file not found: !UPD\_ZIP! 1>&2
+del /f /q "!CLAIMED\_UPDATE!" 2>nul
+goto :resolve\_version
+)
+:: Verify SHA-256 checksum
+if defined UPD\_SHA256 (
+for /f "usebackq delims=" %%H in (`powershell -NoProfile -Command "(Get-FileHash '!UPD\_ZIP!' -Algorithm SHA256).Hash.ToLower()"`) do set "ACTUAL\_SHA=%%H"
+if /i not "!ACTUAL\_SHA!"=="!UPD\_SHA256!" (
+echo [Junie] Checksum mismatch, skipping update 1>&2
+echo [Junie] Expected: !UPD\_SHA256! 1>&2
+echo [Junie] Got: !ACTUAL\_SHA! 1>&2
+del /f /q "!CLAIMED\_UPDATE!" 2>nul
+del /f /q "!UPD\_ZIP!" 2>nul
+goto :resolve\_version
+)
+)
+:: Extract to a staging dir on the same filesystem as %VERSIONS\_DIR%, validate
+:: the resolved binary, then atomically rename into place. On any failure we
+:: rename the claimed manifest back to pending-update.json so the next launch
+:: retries (keeping the zip), and continue with the previously installed version.
+set "UPD\_TARGET=%VERSIONS\_DIR%\!UPD\_VERSION!"
+set "UPD\_RND=!RANDOM!"
+set "UPD\_STAGING\_NAME=.!UPD\_VERSION!.tmp.!UPD\_RND!"
+set "UPD\_OLD\_NAME=.!UPD\_VERSION!.old.!UPD\_RND!"
+set "UPD\_STAGING=%VERSIONS\_DIR%\!UPD\_STAGING\_NAME!"
+set "UPD\_OLD=%VERSIONS\_DIR%\!UPD\_OLD\_NAME!"
+if exist "!UPD\_STAGING!" rmdir /s /q "!UPD\_STAGING!" 2>nul
+mkdir "!UPD\_STAGING!" 2>nul
+echo [Junie] Applying pending update to version !UPD\_VERSION!... 1>&2
+powershell -NoProfile -Command "Expand-Archive -Path '!UPD\_ZIP!' -DestinationPath '!UPD\_STAGING!' -Force" 2>nul
+if errorlevel 1 (
+echo [Junie] Failed to extract update; preserving for retry 1>&2
+rmdir /s /q "!UPD\_STAGING!" 2>nul
+rename "!CLAIMED\_UPDATE!" "pending-update.json" 2>nul
+goto :resolve\_version
+)
+:: Validate extracted binary
+if not exist "!UPD\_STAGING!\junie\junie.exe" (
+echo [Junie] Extracted payload missing junie\junie.exe; preserving for retry 1>&2
+rmdir /s /q "!UPD\_STAGING!" 2>nul
+rename "!CLAIMED\_UPDATE!" "pending-update.json" 2>nul
+goto :resolve\_version
+)
+:: Atomic swap: move any existing version aside, then rename staging into place.
+if exist "!UPD\_TARGET!" rename "!UPD\_TARGET!" "!UPD\_OLD\_NAME!" 2>nul
+move "!UPD\_STAGING!" "!UPD\_TARGET!" >nul 2>nul
+if errorlevel 1 (
+echo [Junie] Failed to install new version; preserving for retry 1>&2
+if exist "!UPD\_OLD!" if not exist "!UPD\_TARGET!" rename "!UPD\_OLD!" "!UPD\_VERSION!" 2>nul
+rmdir /s /q "!UPD\_STAGING!" 2>nul
+rename "!CLAIMED\_UPDATE!" "pending-update.json" 2>nul
+goto :resolve\_version
+)
+:: Best-effort cleanup of the previous tree
+if exist "!UPD\_OLD!" rmdir /s /q "!UPD\_OLD!" 2>nul
+:: Update current pointer file (plain text, not symlink) after a successful swap.
+>"%CURRENT\_FILE%" (echo|set /p="!UPD\_VERSION!")
+:: Cleanup downloaded zip and manifest only after a successful swap
+del /f /q "!UPD\_ZIP!" 2>nul
+del /f /q "!CLAIMED\_UPDATE!" 2>nul
+echo [Junie] Updated to version !UPD\_VERSION! 1>&2
+:: === Resolve Version ===
+:resolve\_version
+set "RESOLVED\_VERSION="
+:: Priority 1: --use-version flag
+for %%A in (%\*) do (
+set "ARG=%%A"
+if "!ARG:~0,14!"=="--use-version=" (
+set "RESOLVED\_VERSION=!ARG:~14!"
+)
+)
+:: Priority 2: JUNIE\_VERSION environment variable
+if not defined RESOLVED\_VERSION (
+if defined JUNIE\_VERSION set "RESOLVED\_VERSION=%JUNIE\_VERSION%"
+)
+:: Priority 3: current pointer file
+if not defined RESOLVED\_VERSION (
+if exist "%CURRENT\_FILE%" (
+set /p RESOLVED\_VERSION=<"%CURRENT\_FILE%"
+)
+)
+if not defined RESOLVED\_VERSION (
+echo [Junie] Error: No version found. Please reinstall Junie. 1>&2
+echo [Junie] Run: irm https://junie.jetbrains.com/install.ps1 ^| iex 1>&2
+exit /b 1
+)
+:: Verify version directory exists
+if not exist "%VERSIONS\_DIR%\%RESOLVED\_VERSION%" (
+echo [Junie] Error: Version %RESOLVED\_VERSION% not found in %VERSIONS\_DIR% 1>&2
+exit /b 1
+)
+:: Locate binary
+set "JUNIE\_EXE=%VERSIONS\_DIR%\%RESOLVED\_VERSION%\junie\junie.exe"
+if not exist "%JUNIE\_EXE%" (
+echo [Junie] Error: Binary not found: %JUNIE\_EXE% 1>&2
+exit /b 1
+)
+:: Set required environment variables
+if not defined EJ\_RUNNER\_PWD set "EJ\_RUNNER\_PWD=%CD%"
+set "JUNIE\_DATA=%JUNIE\_DATA%"
+:: Filter out --use-version from args and launch
+set "FILTERED\_ARGS="
+for %%A in (%\*) do (
+set "ARG=%%A"
+if not "!ARG:~0,14!"=="--use-version=" (
+if defined FILTERED\_ARGS (
+set "FILTERED\_ARGS=!FILTERED\_ARGS! %%A"
+) else (
+set "FILTERED\_ARGS=%%A"
+)
+)
+)
+:: Restore environment but pass important variables to the exe.
+:: Export this shim's own absolute path (%~f0) so the binary can refresh it in
+:: place during auto-update (see ShimUpdater on the binary side).
+endlocal & set "EJ\_RUNNER\_PWD=%EJ\_RUNNER\_PWD%" & set "JUNIE\_DATA=%JUNIE\_DATA%" & set "JUNIE\_SHIM\_PATH=%~f0" & "%JUNIE\_EXE%" %FILTERED\_ARGS%
+'@
+# The shim is a cmd.exe batch file: it MUST use Windows CRLF line endings.
+# This template is maintained with LF, so normalize before writing -- otherwise
+# `goto`/`call` label seeking breaks on LF-only files (e.g. the forward jump to
+# :after\_channel\_oneshot), causing "The system cannot find the batch label
+# specified" on launch.
+$SHIM\_CONTENT = $SHIM\_CONTENT -replace "`r?`n", "`r`n"
+[System.IO.File]::WriteAllText($SHIM\_PATH, $SHIM\_CONTENT)
+Log "Installed successfully!"
+# Add to User PATH permanently (persists across reboots)
+$UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
+if ($UserPath -notlike "\*$JUNIE\_BIN\*") {
+$NewPath = if ($UserPath) { "$UserPath;$JUNIE\_BIN" } else { $JUNIE\_BIN }
+[Environment]::SetEnvironmentVariable("Path", $NewPath, "User")
+Log "Added $JUNIE\_BIN to User PATH."
+}
+Write-Host ""
+Write-Host "Please restart your shell to apply the changes to the PATH variable."
+Write-Host "After that, you can run: junie --help"
+}
